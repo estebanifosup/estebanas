@@ -10,8 +10,8 @@ Déploie sur un VPS Debian (KVM) un NAS complet :
 ## Démarrage rapide
 
 ```bash
-git clone https://github.com/<ton-compte>/nas-lab.git
-cd nas-lab
+git clone https://github.com/estebanifosup/estebanas.git
+cd estebanas
 cp nas.conf.example nas.conf
 nano nas.conf            # au minimum : ZT_NETWORK, ZT_IP, STORAGE_TYPE, STORAGE_LEVEL
 sudo ./install.sh

@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# nas-disks — disques SCSI simulés (LIO / tcm_loop), branchables à chaud
+#   nas-disks init | start | list | dev N | by-id N | unplug N | plug N | replace N
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+# shellcheck source=/dev/null
+source /etc/nas/nas.conf
+
+DIR_IMG=/var/lib/nas-disks
+WWN=naa.5001405000000001
+LOG=/var/log/nas-disks.log
+SAVE=/etc/rtslib-fb-target/saveconfig.json
+
+log() { echo "$(date '+%F %T') $*" | tee -a "$LOG"; }
+die() { echo "Erreur : $*" >&2; exit 1; }
+[[ $EUID -eq 0 ]] || die "à lancer en root"
+
+check_n() {
+  [[ "${1:-}" =~ ^[0-9]+$ ]] && (( $1 >= 1 && $1 <= NB_DISQUES )) \
+    || die "numéro de disque invalide (1..$NB_DISQUES)"
+}
+
+# /dev/sdX du disque N (retrouvé par son modèle SCSI = nom du backstore)
+dev_of() {
+  local d
+  for d in /sys/block/sd*; do
+    [[ -e $d/device/model ]] || continue
+    [[ "$(xargs < "$d/device/model")" == "disk$1" ]] && { echo "/dev/${d##*/}"; return 0; }
+  done
+  return 1
+}
+
+# Chemin stable /dev/disk/by-id/... du disque N
+by_id() {
+  local dev l
+  dev=$(dev_of "$1") || return 1
+  for l in /dev/disk/by-id/wwn-* /dev/disk/by-id/scsi-*; do
+    [[ -e $l && $l != *-part* ]] || continue
+    [[ $(readlink -f "$l") == "$dev" ]] && { echo "$l"; return 0; }
+  done
+  echo "$dev"
+}
+
+exists_bs()  { targetcli "/backstores/fileio/disk$1" ls >/dev/null 2>&1; }
+is_plugged() { targetcli "/loopback/$WWN/luns/lun$(( $1 - 1 ))" ls >/dev/null 2>&1; }
+save()       { targetcli saveconfig >/dev/null; }
+
+create_bs() {
+  targetcli /backstores/fileio create "disk$1" "$DIR_IMG/disk$1.img" "$TAILLE" \
+    write_back=false sparse=true >/dev/null
+}
+
+plug() {
+  is_plugged "$1" && { echo "disk$1 déjà branché"; return 0; }
+  targetcli "/loopback/$WWN/luns" create "/backstores/fileio/disk$1" lun=$(( $1 - 1 )) >/dev/null
+  udevadm settle
+  save
+  log "PLUG    disk$1 -> $(dev_of "$1" || echo '?')"
+}
+
+unplug() {
+  is_plugged "$1" || { echo "disk$1 déjà débranché"; return 0; }
+  local dev; dev=$(dev_of "$1" || echo '?')
+  targetcli "/loopback/$WWN/luns" delete "lun$(( $1 - 1 ))" >/dev/null
+  udevadm settle
+  save
+  log "UNPLUG  disk$1 ($dev)"
+}
+
+case "${1:-}" in
+  init)
+    modprobe tcm_loop
+    mkdir -p "$DIR_IMG"
+    targetcli "/loopback/$WWN" ls >/dev/null 2>&1 || targetcli /loopback create "$WWN" >/dev/null
+    for i in $(seq 1 "$NB_DISQUES"); do
+      exists_bs "$i" || { create_bs "$i"; log "CREATE  disk$i ($TAILLE)"; }
+      plug "$i"
+    done
+    ;;
+  start)   # au démarrage : restaure la configuration LIO sauvegardée
+    modprobe tcm_loop
+    if [[ -f $SAVE ]]; then
+      targetcli restoreconfig savefile="$SAVE" clear_existing=true >/dev/null
+      udevadm settle
+      log "START   configuration LIO restaurée"
+    fi
+    ;;
+  list)
+    printf "%-7s %-10s %s\n" DISQUE ETAT DEVICE
+    for i in $(seq 1 "$NB_DISQUES"); do
+      if is_plugged "$i"; then
+        printf "%-7s %-10s %s\n" "disk$i" branché "$(dev_of "$i" || echo '?')"
+      else
+        printf "%-7s %-10s %s\n" "disk$i" débranché "-"
+      fi
+    done
+    ;;
+  dev)     check_n "${2:-}"; dev_of "$2" || die "disk$2 non branché" ;;
+  by-id)   check_n "${2:-}"; by_id "$2"  || die "disk$2 non branché" ;;
+  unplug)  check_n "${2:-}"; unplug "$2" ;;
+  plug)    check_n "${2:-}"; exists_bs "$2" || die "disk$2 n'existe pas"; plug "$2" ;;
+  replace)
+    check_n "${2:-}"
+    unplug "$2"
+    if exists_bs "$2"; then targetcli /backstores/fileio delete "disk$2" >/dev/null; fi
+    rm -f "$DIR_IMG/disk$2.img"
+    create_bs "$2"
+    log "REPLACE disk$2 (disque neuf, vide)"
+    plug "$2"
+    ;;
+  *) sed -n '2,3p' "$0"; exit 1 ;;
+esac

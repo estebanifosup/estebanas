@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# nas-storage — volume multi-disques monté sur /srv/nas
+#   nas-storage create      crée le volume (DÉTRUIT le contenu des disques)
+#   nas-storage mount       assemble/importe et monte le volume (+ montages SFTP)
+#   nas-storage status      état du volume
+#   nas-storage rebuild N   reconstruit sur le disque N (après nas-disks replace N)
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+# shellcheck source=/dev/null
+source /etc/nas/nas.conf
+
+MNT=/srv/nas
+MD=/dev/md/nas
+POOL=nas
+LOG=/var/log/nas-disks.log
+
+log() { echo "$(date '+%F %T') $*" | tee -a "$LOG"; }
+die() { echo "Erreur : $*" >&2; exit 1; }
+[[ $EUID -eq 0 ]] || die "à lancer en root"
+
+btrfs_meta() {   # profil des métadonnées btrfs selon le profil des données
+  case $STORAGE_LEVEL in
+    single|raid0|raid5) echo raid1 ;;
+    raid6)              echo raid1c3 ;;
+    *)                  echo "$STORAGE_LEVEL" ;;
+  esac
+}
+
+redundant() {
+  case "$STORAGE_TYPE:$STORAGE_LEVEL" in
+    mdadm:0|btrfs:single|btrfs:raid0|zfs:stripe) return 1 ;;
+  esac
+}
+
+create() {
+  [[ -f /etc/nas/storage.done ]] && die "volume déjà créé (supprime /etc/nas/storage.done pour forcer)"
+  mountpoint -q "$MNT" && die "$MNT est déjà monté"
+  local i D=() B=() spec=()
+  for i in $(seq 1 "$NB_DISQUES"); do
+    D+=("$(nas-disks dev "$i")") || die "tous les disques doivent être branchés"
+    B+=("$(nas-disks by-id "$i")")
+  done
+  mkdir -p "$MNT"
+  case $STORAGE_TYPE in
+    mdadm)
+      mdadm --create "$MD" --run --level="$STORAGE_LEVEL" --raid-devices="$NB_DISQUES" \
+            --metadata=1.2 --name=nas "${D[@]}"
+      sed -i '/^ARRAY /d' /etc/mdadm/mdadm.conf
+      mdadm --detail --scan >> /etc/mdadm/mdadm.conf
+      update-initramfs -u >/dev/null 2>&1 || true
+      case $FS_TYPE in
+        ext4) mkfs.ext4 -F -L nas "$MD" ;;
+        xfs)  mkfs.xfs -f -L nas "$MD" ;;
+        *)    die "FS_TYPE inconnu : $FS_TYPE" ;;
+      esac
+      ;;
+    btrfs)
+      mkfs.btrfs -f -L nas -d "$STORAGE_LEVEL" -m "$(btrfs_meta)" "${D[@]}"
+      ;;
+    zfs)
+      case $STORAGE_LEVEL in
+        stripe) spec=("${B[@]}") ;;
+        raid10) for (( i=0; i+1<${#B[@]}; i+=2 )); do spec+=(mirror "${B[i]}" "${B[i+1]}"); done ;;
+        *)      spec=("$STORAGE_LEVEL" "${B[@]}") ;;
+      esac
+      zpool create -f -o ashift=12 -o cachefile=none \
+        -O mountpoint="$MNT" -O compression=lz4 -O atime=off \
+        -O acltype=posixacl -O xattr=sa "$POOL" "${spec[@]}"
+      ;;
+  esac
+  touch /etc/nas/storage.done
+  log "CREATE  volume $STORAGE_TYPE niveau $STORAGE_LEVEL sur $NB_DISQUES disques"
+}
+
+mount_all() {
+  mkdir -p "$MNT"
+  if ! mountpoint -q "$MNT"; then
+    case $STORAGE_TYPE in
+      mdadm)
+        mdadm --assemble --scan --run >/dev/null 2>&1 || true
+        [[ -e $MD ]] || die "grappe $MD introuvable"
+        mount -o noatime "$MD" "$MNT"
+        ;;
+      btrfs)
+        btrfs device scan >/dev/null
+        if ! mount -o noatime LABEL=nas "$MNT" 2>/dev/null; then
+          log "WARN    btrfs monté en mode dégradé"
+          mount -o noatime,degraded LABEL=nas "$MNT"
+        fi
+        ;;
+      zfs)
+        zpool list "$POOL" >/dev/null 2>&1 || zpool import -d /dev/disk/by-id -o cachefile=none "$POOL"
+        zfs mount -a
+        ;;
+    esac
+  fi
+  # Montages pour le chroot SFTP : Public en lecture seule, Projets, pas Data
+  mkdir -p /srv/sftp/public /srv/sftp/projets
+  if [[ -d $MNT/public ]] && ! mountpoint -q /srv/sftp/public; then
+    mount --bind "$MNT/public" /srv/sftp/public
+    mount -o remount,bind,ro /srv/sftp/public
+  fi
+  if [[ -d $MNT/projets ]] && ! mountpoint -q /srv/sftp/projets; then
+    mount --bind "$MNT/projets" /srv/sftp/projets
+  fi
+}
+
+status() {
+  case $STORAGE_TYPE in
+    mdadm) cat /proc/mdstat; mdadm --detail "$MD" ;;
+    btrfs) btrfs filesystem show "$MNT"; btrfs device stats "$MNT"; btrfs filesystem usage "$MNT" ;;
+    zfs)   zpool status -P "$POOL"; zpool list "$POOL" ;;
+  esac
+  echo; df -h "$MNT"
+}
+
+rebuild() {
+  [[ "${1:-}" =~ ^[0-9]+$ ]] || die "usage : nas-storage rebuild N"
+  redundant || die "niveau sans redondance : aucune reconstruction possible, les données sont perdues"
+  local n=$1 dev new old devid t0
+  dev=$(nas-disks dev "$n") || die "disk$n n'est pas branché"
+  t0=$(date +%s)
+  log "REBUILD disk$n ($dev) : début"
+  case $STORAGE_TYPE in
+    mdadm)
+      mdadm "$MD" --remove failed   >/dev/null 2>&1 || true
+      mdadm "$MD" --remove detached >/dev/null 2>&1 || true
+      mdadm "$MD" --add "$dev"
+      sleep 2
+      mdadm --wait "$MD" || true
+      ;;
+    btrfs)
+      # devid du disque disparu : chemin absent, "<missing disk>", ou nom réutilisé par le nouveau disque
+      devid=$(btrfs filesystem show --raw "$MNT" | awk -v new="$dev" '
+        $1 == "devid" { p = $NF
+          if (p ~ /missing|disk>/ || p == new || system("test -b " p) != 0) { print $2; exit } }')
+      [[ -n $devid ]] || die "aucun disque manquant détecté dans le volume btrfs"
+      btrfs replace start -B -f "$devid" "$dev" "$MNT"
+      # Remet au bon profil les blocs éventuellement écrits en mode dégradé
+      btrfs balance start -dconvert="$STORAGE_LEVEL",soft -mconvert="$(btrfs_meta)",soft "$MNT" || true
+      ;;
+    zfs)
+      new=$(nas-disks by-id "$n")
+      old=$(zpool status -P "$POOL" | awk -v pool="$POOL" '
+        $2 ~ /^(UNAVAIL|REMOVED|FAULTED|OFFLINE)$/ && $1 != pool && $1 !~ /^(mirror|raidz)/ { print $1; exit }')
+      [[ -n $old ]] || die "aucun disque défaillant détecté dans le pool"
+      zpool replace "$POOL" "$old" "$new"
+      zpool wait -t resilver "$POOL"
+      ;;
+  esac
+  log "REBUILD disk$n : terminé en $(( $(date +%s) - t0 )) s"
+}
+
+case "${1:-}" in
+  create)  create ;;
+  mount)   mount_all ;;
+  status)  status ;;
+  rebuild) rebuild "${2:-}" ;;
+  *) sed -n '2,6p' "$0"; exit 1 ;;
+esac

@@ -1,0 +1,13 @@
+[Unit]
+Description=NAS - montage du volume multi-disques sur /srv/nas
+Requires=nas-disks.service
+After=nas-disks.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=300
+ExecStart=/usr/local/sbin/nas-storage mount
+
+[Install]
+WantedBy=multi-user.target

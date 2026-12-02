@@ -1,0 +1,44 @@
+# Application de test : WordPress + MariaDB
+# - joignable uniquement depuis le réseau local (BIND_IP = IP ZeroTier)
+# - base de données sur un réseau interne, sans aucun port publié
+# - données persistantes dans ./data, donc sur le volume multi-disques
+name: wordpress
+services:
+  db:
+    image: mariadb:11.4
+    restart: unless-stopped
+    environment:
+      MARIADB_DATABASE: wordpress
+      MARIADB_USER: wordpress
+      MARIADB_PASSWORD: ${DB_PASSWORD}
+      MARIADB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD}
+    volumes:
+      - ./data/db:/var/lib/mysql
+    networks: [backend]
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  app:
+    image: wordpress:6.8-apache
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      WORDPRESS_DB_HOST: db
+      WORDPRESS_DB_USER: wordpress
+      WORDPRESS_DB_PASSWORD: ${DB_PASSWORD}
+      WORDPRESS_DB_NAME: wordpress
+    ports:
+      - "${BIND_IP}:${APP_PORT}:80"
+    volumes:
+      - ./data/wordpress:/var/www/html
+    networks: [backend, frontend]
+
+networks:
+  backend:
+    internal: true
+  frontend: {}

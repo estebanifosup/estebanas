@@ -1,0 +1,12 @@
+[Unit]
+Description=NAS - disques simulés (LIO tcm_loop)
+After=local-fs.target systemd-udevd.service
+Before=nas-storage.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/nas-disks start
+
+[Install]
+WantedBy=multi-user.target

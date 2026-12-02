@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# nas-users — utilisateurs du NAS et leurs accès (seule source de vérité, utilisée aussi par le web)
+#   nas-users list [--json]
+#   nas-users show <user> [--json]
+#   nas-users add <user>                    mot de passe lu sur l'entrée standard
+#   nas-users passwd <user>                 change le mot de passe Linux + Samba
+#   nas-users del <user>
+#   nas-users grant  <user> <data-rw|data-ro|projets>
+#   nas-users revoke <user> <data-rw|data-ro|projets>
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+# shellcheck source=/dev/null
+source /etc/nas/nas.conf
+
+MARK=nas-users                     # groupe qui marque les comptes gérés par cet outil
+ACCESS=(data-rw data-ro projets)
+declare -A GROUP=([data-rw]=nas-data-rw [data-ro]=nas-data-ro [projets]=nas-projets)
+LOG=/var/log/nas-users.log
+
+die() { echo "Erreur : $*" >&2; exit 1; }
+log() { echo "$(date '+%F %T') [${SUDO_USER:-root}] $*" >> "$LOG"; }
+[[ $EUID -eq 0 ]] || die "à lancer en root"
+
+in_group() { id -nG "$1" | tr ' ' '\n' | grep -qx "$2"; }
+
+valid_name() {
+  [[ ${1:-} =~ ^[a-z][a-z0-9_-]{2,31}$ ]] \
+    || die "nom invalide (minuscules, chiffres, - ou _, 3 à 32 caractères, commence par une lettre)"
+}
+
+valid_access() {
+  local a
+  for a in "${ACCESS[@]}"; do [[ ${1:-} == "$a" ]] && return 0; done
+  die "accès invalide (${ACCESS[*]})"
+}
+
+# Vérifie qu'un compte existe, est géré par nas-users et n'est pas protégé
+managed() {
+  valid_name "$1"
+  [[ $1 == root || $1 == "$ADMIN_USER" ]] && die "le compte $1 est protégé"
+  id "$1" >/dev/null 2>&1 || die "utilisateur inconnu : $1"
+  (( $(id -u "$1") >= 1000 )) || die "compte système protégé : $1"
+  in_group "$1" "$MARK" || die "$1 n'est pas un utilisateur du NAS"
+}
+
+read_pw() {
+  local p p2
+  if [[ -t 0 ]]; then
+    read -rsp "Mot de passe : " p; echo >&2
+    read -rsp "Confirmation : " p2; echo >&2
+    [[ $p == "$p2" ]] || die "les mots de passe diffèrent"
+  else
+    IFS= read -r p || [[ -n $p ]] || die "mot de passe attendu sur l'entrée standard"
+  fi
+  (( ${#p} >= 8 )) || die "mot de passe trop court (8 caractères minimum)"
+  printf '%s' "$p"
+}
+
+set_pw() {   # mot de passe Linux (SFTP) et Samba identiques
+  printf '%s:%s\n' "$1" "$2" | chpasswd
+  printf '%s\n%s\n' "$2" "$2" | smbpasswd -s -a "$1" >/dev/null
+  smbpasswd -e "$1" >/dev/null
+}
+
+members() { getent group "$MARK" | cut -d: -f4 | tr ',' '\n' | sed '/^$/d' | sort; }
+
+user_access() { local a; for a in "${ACCESS[@]}"; do in_group "$1" "${GROUP[$a]}" && echo "$a"; done; return 0; }
+
+json_user() {
+  local a first=1
+  printf '{"name":"%s","access":[' "$1"
+  for a in $(user_access "$1"); do
+    (( first )) || printf ','
+    printf '"%s"' "$a"; first=0
+  done
+  printf ']}'
+}
+
+cmd=${1:-}; shift || true
+case $cmd in
+  list)
+    if [[ ${1:-} == --json ]]; then
+      first=1; printf '['
+      for u in $(members); do (( first )) || printf ','; json_user "$u"; first=0; done
+      printf ']\n'
+    else
+      printf "%-16s %s\n" UTILISATEUR ACCES
+      for u in $(members); do printf "%-16s %s\n" "$u" "$(user_access "$u" | paste -sd, -)"; done
+    fi
+    ;;
+  show)
+    managed "${1:-}"
+    if [[ ${2:-} == --json ]]; then json_user "$1"; echo; else user_access "$1"; fi
+    ;;
+  add)
+    valid_name "${1:-}"
+    id "$1" >/dev/null 2>&1 && die "le compte $1 existe déjà"
+    getent group "$1" >/dev/null && die "un groupe porte déjà le nom $1"
+    pw=$(read_pw)
+    useradd -M -d / -s /usr/sbin/nologin -U -G "$MARK,sftp-nas" "$1"
+    set_pw "$1" "$pw"
+    log "ADD $1"; echo "Utilisateur $1 créé."
+    ;;
+  passwd)
+    managed "${1:-}"
+    pw=$(read_pw)
+    set_pw "$1" "$pw"
+    log "PASSWD $1"; echo "Mot de passe de $1 modifié."
+    ;;
+  del)
+    managed "${1:-}"
+    smbpasswd -x "$1" >/dev/null 2>&1 || true
+    pkill -KILL -u "$1" 2>/dev/null || true
+    userdel "$1"
+    log "DEL $1"; echo "Utilisateur $1 supprimé."
+    ;;
+  grant)
+    managed "${1:-}"; valid_access "${2:-}"
+    # data-rw et data-ro s'excluent
+    case $2 in
+      data-rw) gpasswd -d "$1" nas-data-ro >/dev/null 2>&1 || true ;;
+      data-ro) gpasswd -d "$1" nas-data-rw >/dev/null 2>&1 || true ;;
+    esac
+    usermod -aG "${GROUP[$2]}" "$1"
+    log "GRANT $1 $2"; echo "Accès $2 accordé à $1."
+    ;;
+  revoke)
+    managed "${1:-}"; valid_access "${2:-}"
+    gpasswd -d "$1" "${GROUP[$2]}" >/dev/null 2>&1 || true
+    log "REVOKE $1 $2"; echo "Accès $2 retiré à $1."
+    ;;
+  *) sed -n '2,9p' "$0"; exit 1 ;;
+esac

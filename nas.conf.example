@@ -1,0 +1,31 @@
+# Configuration du NAS — copier en nas.conf et compléter avant ./install.sh
+# Ce fichier est lu par bash : pas d'espace autour du signe =.
+
+NAS_HOSTNAME=nas
+
+# ---- Réseau LOCAL (ZeroTier) ----
+ZT_NETWORK=""                 # ID du réseau ZeroTier (16 caractères hexadécimaux)
+ZT_IP="10.147.17.1"           # IP fixe du serveur, à attribuer dans la console ZeroTier
+ZT_SUBNET="10.147.17.0/24"    # plage du réseau ZeroTier
+
+# ---- Disques simulés (LIO / tcm_loop) ----
+NB_DISQUES=4
+TAILLE=20G
+
+# ---- Stockage multi-disques ----
+STORAGE_TYPE=mdadm            # mdadm | btrfs | zfs
+STORAGE_LEVEL=5               # mdadm : 0 1 5 6 10
+                              # btrfs : single raid0 raid1 raid1c3 raid10 raid5 raid6
+                              # zfs   : stripe mirror raid10 raidz1 raidz2 raidz3
+FS_TYPE=ext4                  # mdadm uniquement : ext4 | xfs
+
+# ---- Comptes ----
+ADMIN_USER=admin
+ADMIN_SSH_KEY=""              # clé publique SSH d'admin. Si vide, SSH n'est PAS durci.
+# Utilisateurs créés à l'installation et leurs accès (data-rw, data-ro, projets)
+INIT_ACCESS="rocky:data-rw,projets anne:data-ro"
+
+# ---- Services ----
+APP_PORT=8080                 # application WordPress (local uniquement)
+WEB_PORT=8090                 # interface web de gestion (local uniquement)
+PUBLIC_DOMAIN=""              # optionnel : nom de domaine pour servir Public en HTTPS
